@@ -87,8 +87,8 @@ def make_abs(fakes):
                 if any(u['username'].lower() == body['username'].lower() for u in fakes.abs_users):
                     return self.reply(400, 'Username already taken')
                 fakes.created_users.append(body)
-                fakes.abs_users.append({'id': 'u-new', 'username': body['username']})
-                return self.reply(200, {'user': {'username': body['username']}})
+                fakes.abs_users.append({'id': 'u-' + body['username'], 'username': body['username']})
+                return self.reply(200, {'user': {'id': 'u-' + body['username'], 'username': body['username']}})
             self.reply(404, 'nope')
 
     return serve(H)
@@ -330,6 +330,49 @@ class BrokerTest(unittest.TestCase):
         conn.commit()
         broker.init_db()
         self.assertEqual(conn.execute('SELECT ready_notified FROM requests').fetchone()[0], 1)
+
+    # -- invites and monthly allowances --
+    def test_invite_link_creates_account_with_allowance(self):
+        self.assertEqual(self.call('POST', '/api/invites', {'username': 'bobby'}, FRIEND_TOKEN)[0], 403)
+        self.assertEqual(self.call('POST', '/api/invites', {'username': 'dave'}, ADMIN_TOKEN)[0], 409)
+        status, inv = self.call('POST', '/api/invites', {'username': 'bobby', 'monthlyBooks': 4}, ADMIN_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(inv['path'], f"/frogshelf/invite/{inv['code']}")
+        # the page is served, through the tunnel prefix too
+        with urllib.request.urlopen(self.base + inv['path']) as r:
+            self.assertIn(b'Choose a password', r.read())
+        self.assertEqual(self.call('GET', f"/api/invites/{inv['code']}"), (200, {'username': 'bobby'}))
+        self.assertEqual(self.call('GET', '/api/invites/wrong-code-123')[0], 404)
+        # the name is reserved while the invite is open
+        self.assertEqual(self.call('POST', '/api/signup', {'username': 'Bobby'})[0], 409)
+        # a new invite for the same name replaces the old link
+        status, inv2 = self.call('POST', '/api/invites', {'username': 'bobby', 'monthlyBooks': 4}, ADMIN_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call('GET', f"/api/invites/{inv['code']}")[0], 410)
+        inv = inv2
+        self.assertEqual(self.call('POST', f"/api/invites/{inv['code']}/complete", {'password': 'short'})[0], 400)
+        status, done = self.call('POST', f"/api/invites/{inv['code']}/complete", {'password': 'frogs-are-great'})
+        self.assertEqual((status, done['username']), (200, 'bobby'))
+        self.assertEqual(self.fakes.created_users[-1]['password'], 'frogs-are-great')
+        self.assertEqual(self.call('POST', f"/api/invites/{inv['code']}/complete", {'password': 'frogs-are-great'})[0], 410)
+        self.assertEqual(broker.monthly_allowance('u-bobby'), (4, 0))
+
+    def test_monthly_allowance_skips_approval_then_falls_back(self):
+        self.assertEqual(self.call('POST', '/api/allowances', {'username': 'dave', 'monthlyBooks': 2}, FRIEND_TOKEN)[0], 403)
+        self.assertEqual(self.call('POST', '/api/allowances', {'username': 'dave', 'monthlyBooks': 2}, ADMIN_TOKEN)[0], 200)
+        for i, expected in enumerate(['requested', 'requested', 'pending']):
+            status, body = self.call('POST', '/api/requests', {'bookId': f'OL{i + 10}W', 'title': f'Book {i}'}, FRIEND_TOKEN)
+            self.assertEqual((status, body['status']), (200, expected))
+        self.assertEqual(self.fakes.ll_books.get('OL10W'), 'Wanted')
+        self.assertIsNone(self.fakes.ll_books.get('OL12W'))
+        self.wait_ntfy(3)
+        self.assertIn('(1 of 2 this month)', self.fakes.ntfy[0][0])
+        # last month's books don't count
+        broker.db().execute('UPDATE requests SET created_at=created_at-40*86400 WHERE decided_by=?', (broker.ALLOWANCE_DECIDER,))
+        broker.db().commit()
+        self.assertEqual(broker.monthly_allowance('u-friend'), (2, 0))
+        # someone without an allowance still waits
+        self.assertEqual(self.call('POST', '/api/requests', {'bookId': 'OL99W', 'title': 'X'}, OTHER_TOKEN)[1]['status'], 'pending')
 
     # -- identity --
     def test_info_and_me(self):

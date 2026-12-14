@@ -11,6 +11,8 @@ Sits between the Frogshelf app and LazyLibrarian so the LazyLibrarian API key ne
 - New book and account requests are announced through ntfy, and pushed to admins' phones in the Frogshelf app
   (Firebase Cloud Messaging) with Approve/Deny buttons. The buttons carry a one-off key, so they work without signing in.
 - When a requested book reaches the library, the person who asked for it gets a push.
+- Admins can invite someone by name: the invite link opens a small page where they choose their password, which
+  creates the account. Users can have a monthly allowance of book requests that go through without approval.
 
 Standard library only, so it runs on a stock python image. Configuration comes from a JSON file
 (BROKER_CONFIG, default /config/config.json); see config.example.json.
@@ -57,6 +59,7 @@ DEFAULTS = {
     'signup_per_ip_per_day': 3,
     'signup_max_pending': 25,
     'signup_expiry_days': 14,
+    'invite_expiry_days': 30,
     # Permissions for accounts created through signup (merged over Audiobookshelf's "user" defaults)
     'friend_permissions': {
         'download': True,
@@ -177,6 +180,10 @@ def abs_create_user(username, password):
     status, text = abs_admin('POST', '/api/users', body)
     if status != 200:
         raise UpstreamError(text.strip() or f'Audiobookshelf returned HTTP {status}', 400 if status == 400 else 502)
+    try:
+        return (json.loads(text).get('user') or {}).get('id')
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -511,6 +518,25 @@ CREATE TABLE IF NOT EXISTS signups (
   decided_by TEXT
 );
 
+CREATE TABLE IF NOT EXISTS invites (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL,
+  code_hash TEXT NOT NULL,           -- the secret in the invite link; only its hash is kept
+  monthly_books INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,              -- open | used | revoked
+  created_at REAL NOT NULL,
+  created_by TEXT NOT NULL,
+  used_at REAL,
+  user_id TEXT
+);
+
+-- Book requests a user may make each calendar month without approval
+CREATE TABLE IF NOT EXISTS allowances (
+  user_id TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  monthly_books INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS push_devices (
   token TEXT PRIMARY KEY,            -- the device's FCM registration token
   user_id TEXT NOT NULL,             -- the Audiobookshelf user it was registered by
@@ -621,6 +647,24 @@ def book_statuses(ctx):
     return {'statuses': statuses}
 
 
+ALLOWANCE_DECIDER = 'monthly allowance'
+
+
+def month_start(now=None):
+    t = time.localtime(now or time.time())
+    return time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+
+
+def monthly_allowance(user_id):
+    """(books allowed without approval this calendar month, how many of those are used)."""
+    row = db().execute('SELECT monthly_books FROM allowances WHERE user_id=?', (user_id,)).fetchone()
+    if not row or row['monthly_books'] <= 0:
+        return 0, 0
+    used = db().execute('SELECT COUNT(*) FROM requests WHERE user_id=? AND decided_by=? AND created_at >= ?',
+                        (user_id, ALLOWANCE_DECIDER, month_start())).fetchone()[0]
+    return row['monthly_books'], used
+
+
 @route('POST', '/api/requests')
 def create_request(ctx):
     user = ctx.require_user()
@@ -642,6 +686,17 @@ def create_request(ctx):
         db().execute("""INSERT INTO requests (book_id,title,author,cover_url,user_id,username,status,created_at,decided_at,decided_by)
                         VALUES (?,?,?,?,?,?, 'approved', ?, ?, ?)""", (book_id, title, author, cover_url, user['id'], user['username'], now, now, user['username']))
         db().commit()
+        return {'status': 'requested'}
+
+    allowance, used = monthly_allowance(user['id'])
+    if used < allowance:
+        ll_add_and_search(book_id)
+        db().execute("""INSERT INTO requests (book_id,title,author,cover_url,user_id,username,status,created_at,decided_at,decided_by)
+                        VALUES (?,?,?,?,?,?, 'approved', ?, ?, ?)""",
+                     (book_id, title, author, cover_url, user['id'], user['username'], now, now, ALLOWANCE_DECIDER))
+        db().commit()
+        notify(f'{user["username"]} requested a book ({used + 1} of {allowance} this month)',
+               f'{title}' + (f' by {author}' if author else '') + ' - no approval needed, it is downloading.', 'books')
         return {'status': 'requested'}
 
     pending = db().execute("SELECT id FROM requests WHERE book_id=? AND user_id=? AND status='pending'", (book_id, user['id'])).fetchone()
@@ -812,7 +867,8 @@ def signup(ctx):
     waiting = db().execute("SELECT COUNT(*) FROM signups WHERE status='pending'").fetchone()[0]
     if waiting >= CONFIG['signup_max_pending']:
         raise ApiError(429, 'Too many account requests are waiting for approval right now')
-    taken = db().execute("SELECT 1 FROM signups WHERE lower(username)=lower(?) AND status IN ('pending','approved')", (username,)).fetchone()
+    taken = db().execute("SELECT 1 FROM signups WHERE lower(username)=lower(?) AND status IN ('pending','approved')", (username,)).fetchone() \
+        or db().execute("SELECT 1 FROM invites WHERE lower(username)=lower(?) AND status='open'", (username,)).fetchone()
     if taken or abs_username_taken(username):
         raise ApiError(409, 'That username is already taken')
 
@@ -879,6 +935,151 @@ def approve_signup(ctx, id):
 @route('POST', '/api/signups/{id}/deny')
 def deny_signup(ctx, id):
     return decide_signup(ctx, id, 'denied')
+
+
+# -- invites: an admin names the account, the invited person picks the password --
+
+def invite_by_code(code):
+    if not code or len(code) > 100:
+        raise ApiError(404, 'Invite not found')
+    row = db().execute('SELECT * FROM invites WHERE code_hash=?', (hash_token(code),)).fetchone()
+    if not row:
+        raise ApiError(404, 'Invite not found')
+    if row['status'] == 'open' and row['created_at'] < time.time() - CONFIG['invite_expiry_days'] * 86400:
+        raise ApiError(410, 'This invite has expired, ask for a new one')
+    if row['status'] != 'open':
+        raise ApiError(410, 'This invite was already used')
+    return row
+
+
+@route('POST', '/api/invites')
+def create_invite(ctx):
+    admin = ctx.require_admin()
+    body = ctx.json()
+    username = str(body.get('username') or '').strip()
+    if not USERNAME_RE.match(username):
+        raise ApiError(400, 'Usernames are 3-32 letters, numbers, dots, dashes or underscores')
+    monthly = body.get('monthlyBooks', 0)
+    if not isinstance(monthly, int) or not 0 <= monthly <= 100:
+        raise ApiError(400, 'monthlyBooks must be a whole number from 0 to 100')
+    taken = db().execute("SELECT 1 FROM signups WHERE lower(username)=lower(?) AND status IN ('pending','approved')", (username,)).fetchone()
+    if taken or abs_username_taken(username):
+        raise ApiError(409, 'That username is already taken')
+    # A new invite for the same name replaces the old link
+    db().execute("UPDATE invites SET status='revoked' WHERE lower(username)=lower(?) AND status='open'", (username,))
+    code = secrets.token_urlsafe(18)
+    db().execute("""INSERT INTO invites (username, code_hash, monthly_books, status, created_at, created_by)
+                    VALUES (?,?,?, 'open', ?, ?)""", (username, hash_token(code), monthly, time.time(), admin['username']))
+    db().commit()
+    return {'username': username, 'code': code, 'path': f'{PATH_PREFIX}/invite/{code}', 'monthlyBooks': monthly}
+
+
+@route('GET', '/api/invites/{code}')
+def invite_info(ctx, code):
+    row = invite_by_code(code)
+    return {'username': row['username']}
+
+
+@route('POST', '/api/invites/{code}/complete')
+def complete_invite(ctx, code):
+    row = invite_by_code(code)
+    password = str(ctx.json().get('password') or '')
+    if len(password) < 8:
+        raise ApiError(400, 'Passwords need at least 8 characters')
+    # Claim it first so two submissions can't both create the account
+    cur = db().execute("UPDATE invites SET status='used', used_at=? WHERE id=? AND status='open'", (time.time(), row['id']))
+    db().commit()
+    if cur.rowcount != 1:
+        raise ApiError(410, 'This invite was already used')
+    try:
+        user_id = abs_create_user(row['username'], password)
+    except Exception:
+        db().execute("UPDATE invites SET status='open', used_at=NULL WHERE id=?", (row['id'],))
+        db().commit()
+        raise
+    db().execute('UPDATE invites SET user_id=? WHERE id=?', (user_id, row['id']))
+    if user_id and row['monthly_books'] > 0:
+        db().execute('INSERT OR REPLACE INTO allowances (user_id, username, monthly_books) VALUES (?,?,?)',
+                     (user_id, row['username'], row['monthly_books']))
+    db().commit()
+    notify(f'New account ready: {row["username"]}', f'{row["username"]} used their invite and can sign in now.', 'white_check_mark')
+    return {'status': 'completed', 'username': row['username']}
+
+
+@route('POST', '/api/allowances')
+def set_allowance(ctx):
+    """Admins: change someone's monthly allowance by username (0 removes it)."""
+    ctx.require_admin()
+    body = ctx.json()
+    username = str(body.get('username') or '').strip()
+    monthly = body.get('monthlyBooks')
+    if not isinstance(monthly, int) or not 0 <= monthly <= 100:
+        raise ApiError(400, 'monthlyBooks must be a whole number from 0 to 100')
+    status, text = abs_admin('GET', '/api/users')
+    if status != 200:
+        raise UpstreamError(f'Audiobookshelf returned HTTP {status} listing users')
+    user = next((u for u in json.loads(text).get('users', []) if u.get('username', '').lower() == username.lower()), None)
+    if not user:
+        raise ApiError(404, 'No such user')
+    if monthly == 0:
+        db().execute('DELETE FROM allowances WHERE user_id=?', (user['id'],))
+    else:
+        db().execute('INSERT OR REPLACE INTO allowances (user_id, username, monthly_books) VALUES (?,?,?)',
+                     (user['id'], user['username'], monthly))
+    db().commit()
+    return {'username': user['username'], 'monthlyBooks': monthly}
+
+
+INVITE_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frogshelf invite</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #111827; color: #f3f4f6; display: flex; min-height: 100vh;
+         align-items: center; justify-content: center; }
+  main { width: min(360px, 90vw); }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; } p { color: #9ca3af; line-height: 1.4; }
+  label { display: block; margin: 1rem 0 .3rem; font-size: .9rem; }
+  input { width: 100%; box-sizing: border-box; padding: .7rem; border-radius: .5rem; border: 1px solid #374151;
+          background: #1f2937; color: inherit; font-size: 1rem; }
+  button { margin-top: 1.25rem; width: 100%; padding: .8rem; border: 0; border-radius: .5rem; background: #16a34a;
+           color: white; font-size: 1rem; font-weight: 600; }
+  button:disabled { opacity: .5; } .error { color: #f87171; } .ok { color: #4ade80; }
+</style></head><body><main>
+<h1>Welcome to Frogshelf</h1>
+<p id="intro">Checking your invite...</p>
+<form id="form" hidden>
+  <label>Username</label><input id="user" disabled>
+  <label for="pw">Choose a password</label><input id="pw" type="password" minlength="8" autocomplete="new-password" required>
+  <label for="pw2">Type it again</label><input id="pw2" type="password" minlength="8" autocomplete="new-password" required>
+  <button id="go">Create my account</button>
+</form>
+<p id="msg"></p>
+</main><script>
+const code = location.pathname.split('/').pop()
+const api = location.pathname.replace(/\\/invite\\/[^/]+$/, '') + '/api/invites/' + encodeURIComponent(code)
+const $ = (id) => document.getElementById(id)
+fetch(api).then(async (r) => {
+  const d = await r.json()
+  if (!r.ok) { $('intro').textContent = d.error || 'This invite does not work.'; $('intro').className = 'error'; return }
+  $('intro').textContent = 'Pick a password for your account. You will use it to sign in to the Frogshelf app.'
+  $('user').value = d.username
+  $('form').hidden = false
+})
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  if ($('pw').value !== $('pw2').value) { $('msg').textContent = 'The two passwords are different.'; $('msg').className = 'error'; return }
+  $('go').disabled = true
+  const r = await fetch(api + '/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('pw').value }) })
+  const d = await r.json()
+  if (r.ok) {
+    $('form').hidden = true
+    $('intro').textContent = ''
+    $('msg').className = 'ok'
+    $('msg').textContent = 'All set! Open the Frogshelf app, connect to ' + location.host + ' and sign in as ' + d.username + ' with the password you just chose.'
+  } else { $('msg').textContent = d.error || 'Something went wrong.'; $('msg').className = 'error'; $('go').disabled = false }
+})
+</script></body></html>
+"""
 
 
 PUSH_TOKEN_RE = re.compile(r'^[A-Za-z0-9_:.-]{20,4096}$')
@@ -980,6 +1181,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_html(self, html):
+        body = html.encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_cors(self):
         # Requests carry a bearer token, never cookies, so allowing any origin is safe (used by the dev server)
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -1028,6 +1239,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == 'GET' and path.startswith('/api/covers/'):
                 return self.serve_cover(path)
+            if method == 'GET' and re.match(r'^/invite/[A-Za-z0-9_-]{10,100}$', path):
+                return self.send_html(INVITE_PAGE)
             for route_method, regex, fn in ROUTES:
                 match = regex.match(path)
                 if match and route_method == method:
@@ -1043,8 +1256,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {'error': 'Something went wrong on the server'})
 
     def log_message(self, fmt, *args):
-        # Paths only: query strings can hold signup tokens
-        log.info('%s "%s" %s', self.client_ip, self.requestline.split('?')[0], args[1] if len(args) > 1 else '')
+        # Paths only: query strings can hold signup tokens; invite codes in paths are hidden too
+        line = re.sub(r'/invites?/[^/ ]+', lambda m: m.group(0).split('/')[1] and '/' + m.group(0).split('/')[1] + '/...', self.requestline.split('?')[0])
+        log.info('%s "%s" %s', self.client_ip, line, args[1] if len(args) > 1 else '')
 
 
 def main():
