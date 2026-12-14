@@ -92,3 +92,4 @@ sw.*
 /resources/
 /android/app/release/
 __pycache__/
+android/app/google-services.json

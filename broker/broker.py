@@ -8,12 +8,15 @@ Sits between the Frogshelf app and LazyLibrarian so the LazyLibrarian API key ne
 - Admin book requests go straight to LazyLibrarian. Other users' requests wait for admin approval.
 - People without an account can ask for one. Once an admin approves, they choose a password and the
   broker creates the Audiobookshelf account with it. Passwords are never stored.
-- New book and account requests are announced through ntfy.
+- New book and account requests are announced through ntfy, and pushed to admins' phones in the Frogshelf app
+  (Firebase Cloud Messaging) with Approve/Deny buttons. The buttons carry a one-off key, so they work without signing in.
+- When a requested book reaches the library, the person who asked for it gets a push.
 
 Standard library only, so it runs on a stock python image. Configuration comes from a JSON file
 (BROKER_CONFIG, default /config/config.json); see config.example.json.
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -44,6 +47,11 @@ DEFAULTS = {
     'll_api_key': '',
     'ntfy_url': '',
     'ntfy_token': '',
+    # Firebase service account JSON (Project settings > Service accounts), for push notifications in the app
+    'fcm_service_account': '/config/firebase-service-account.json',
+    'fcm_api_url': 'https://fcm.googleapis.com',
+    # How often to look for requested books that reached the library
+    'ready_check_seconds': 120,
     'signup_enabled': True,
     # Signup limits: per client address per day, and how many can wait for approval at once
     'signup_per_ip_per_day': 3,
@@ -329,6 +337,143 @@ def notify(title, message, tags='books'):
     threading.Thread(target=send, daemon=True).start()
 
 
+# Push notifications (Firebase Cloud Messaging, HTTP v1)
+# ---------------------------------------------------------------------------------------------------------------------
+# Google's OAuth wants a JWT signed with the service account's RSA key. The standard library has no RSA, so the
+# signature (RS256: PKCS#1 v1.5 over SHA-256) is computed here; it needs only the private key's n and d.
+
+FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging'
+SHA256_DIGEST_INFO = bytes.fromhex('3031300d060960864801650304020105000420')
+
+
+def _der_read(data, pos):
+    """One DER element at pos: (tag, value, next position)."""
+    tag = data[pos]
+    length = data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        count = length & 0x7f
+        length = int.from_bytes(data[pos:pos + count], 'big')
+        pos += count
+    return tag, data[pos:pos + length], pos + length
+
+
+def _der_sequence(data):
+    items, pos = [], 0
+    while pos < len(data):
+        tag, value, pos = _der_read(data, pos)
+        items.append((tag, value))
+    return items
+
+
+def rsa_private_key(pem):
+    """(n, d) of a PEM private key, PKCS#8 (as Google issues them) or PKCS#1."""
+    lines = [line for line in pem.strip().splitlines() if not line.startswith('-----')]
+    der = base64.b64decode(''.join(lines))
+    _, outer, _ = _der_read(der, 0)
+    items = _der_sequence(outer)
+    if len(items) >= 3 and items[1][0] == 0x30 and items[2][0] == 0x04:
+        _, inner, _ = _der_read(items[2][1], 0)   # PKCS#8 wraps the PKCS#1 key in an OCTET STRING
+        items = _der_sequence(inner)
+    ints = [int.from_bytes(value, 'big') for tag, value in items if tag == 0x02]
+    return ints[1], ints[3]
+
+
+def rs256_sign(message, n, d):
+    k = (n.bit_length() + 7) // 8
+    digest = SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
+    encoded = b'\x00\x01' + b'\xff' * (k - len(digest) - 3) + b'\x00' + digest
+    return pow(int.from_bytes(encoded, 'big'), d, n).to_bytes(k, 'big')
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+
+_fcm = {'token': None, 'expires': 0, 'account': None}
+_fcm_lock = threading.Lock()
+
+
+def fcm_account():
+    path = CONFIG.get('fcm_service_account')
+    if not path or not os.path.exists(path):
+        return None
+    if _fcm['account'] is None:
+        with open(path) as f:
+            _fcm['account'] = json.load(f)
+    return _fcm['account']
+
+
+def fcm_access_token(account):
+    with _fcm_lock:
+        if _fcm['token'] and time.time() < _fcm['expires'] - 60:
+            return _fcm['token']
+        now = int(time.time())
+        token_uri = account.get('token_uri') or 'https://oauth2.googleapis.com/token'
+        header = _b64url(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())
+        claims = _b64url(json.dumps({'iss': account['client_email'], 'scope': FCM_SCOPE, 'aud': token_uri,
+                                     'iat': now, 'exp': now + 3600}).encode())
+        n, d = rsa_private_key(account['private_key'])
+        jwt = f'{header}.{claims}.' + _b64url(rs256_sign(f'{header}.{claims}'.encode(), n, d))
+        form = urllib.parse.urlencode({'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                                       'assertion': jwt})
+        status, raw = http_call('POST', token_uri, {'Content-Type': 'application/x-www-form-urlencoded'}, form)
+        if status != 200:
+            raise UpstreamError(f'Google OAuth returned HTTP {status}')
+        answer = json.loads(raw)
+        _fcm.update(token=answer['access_token'], expires=time.time() + int(answer.get('expires_in', 3600)))
+        return _fcm['token']
+
+
+def fcm_message(token, title, body, data, channel):
+    """Data-only, so the app's own messaging service builds the notification (buttons included)."""
+    payload = {'title': title, 'body': body, 'channel': channel}
+    payload.update({k: str(v) for k, v in data.items()})
+    return {'message': {'token': token, 'android': {'priority': 'high'}, 'data': payload}}
+
+
+def push(tokens, title, body, data, channel):
+    """Sends to the given devices in the background. Devices Firebase no longer knows are forgotten."""
+    account = fcm_account()
+    if not account or not tokens:
+        return
+
+    def send():
+        try:
+            access = fcm_access_token(account)
+        except (UpstreamError, KeyError, ValueError) as e:
+            log.warning('Firebase sign-in failed: %s', e)
+            return
+        url = f"{CONFIG['fcm_api_url']}/v1/projects/{account['project_id']}/messages:send"
+        gone = []
+        for token in tokens:
+            try:
+                status, raw = http_call('POST', url, {'Authorization': f'Bearer {access}', 'Content-Type': 'application/json'},
+                                        json.dumps(fcm_message(token, title, body, data, channel)), timeout=10)
+            except UpstreamError as e:
+                log.warning('Push failed: %s', e)
+                continue
+            if status in (404, 410) or (status == 400 and 'registration token' in str(raw)):
+                gone.append(token)
+            elif status >= 400:
+                log.warning('Firebase returned HTTP %s', status)
+        if gone:
+            conn = sqlite3.connect(CONFIG['db_path'], timeout=10)
+            conn.executemany('DELETE FROM push_devices WHERE token=?', [(t,) for t in gone])
+            conn.commit()
+            conn.close()
+
+    threading.Thread(target=send, daemon=True).start()
+
+
+def push_admins(title, body, data, channel):
+    push([r['token'] for r in db().execute('SELECT token FROM push_devices WHERE is_admin=1')], title, body, data, channel)
+
+
+def push_user(user_id, title, body, data, channel):
+    push([r['token'] for r in db().execute('SELECT token FROM push_devices WHERE user_id=?', (user_id,))], title, body, data, channel)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------------------------------------------------
@@ -345,7 +490,9 @@ CREATE TABLE IF NOT EXISTS requests (
   status TEXT NOT NULL,              -- pending | approved | denied | cancelled
   created_at REAL NOT NULL,
   decided_at REAL,
-  decided_by TEXT
+  decided_by TEXT,
+  admin_hash TEXT,                   -- one-off key in the admins' push buttons; only its hash is kept
+  ready_notified INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS requests_book ON requests(book_id);
 CREATE INDEX IF NOT EXISTS requests_user ON requests(user_id);
@@ -356,11 +503,19 @@ CREATE TABLE IF NOT EXISTS signups (
   display_name TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
   token_hash TEXT NOT NULL,          -- the requester's secret; only its hash is kept
+  admin_hash TEXT,                   -- one-off key in the admins' push buttons; only its hash is kept
   client_ip TEXT NOT NULL,
   status TEXT NOT NULL,              -- pending | approved | denied | completed | expired
   created_at REAL NOT NULL,
   decided_at REAL,
   decided_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS push_devices (
+  token TEXT PRIMARY KEY,            -- the device's FCM registration token
+  user_id TEXT NOT NULL,             -- the Audiobookshelf user it was registered by
+  is_admin INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL
 );
 """
 
@@ -380,6 +535,15 @@ def db():
 def init_db():
     os.makedirs(os.path.dirname(CONFIG['db_path']) or '.', exist_ok=True)
     db().executescript(SCHEMA)
+    # Columns added after the first release
+    for table, column, ddl in (('requests', 'admin_hash', 'TEXT'), ('signups', 'admin_hash', 'TEXT'),
+                               ('requests', 'ready_notified', 'INTEGER NOT NULL DEFAULT 0')):
+        columns = [r[1] for r in db().execute(f'PRAGMA table_info({table})')]
+        if column not in columns:
+            db().execute(f'ALTER TABLE {table} ADD COLUMN {column} {ddl}')
+            if column == 'ready_notified':
+                # Books requested before push existed: don't announce them all at once
+                db().execute('UPDATE requests SET ready_notified=1')
     db().commit()
 
 
@@ -482,10 +646,15 @@ def create_request(ctx):
 
     pending = db().execute("SELECT id FROM requests WHERE book_id=? AND user_id=? AND status='pending'", (book_id, user['id'])).fetchone()
     if not pending:
-        db().execute("""INSERT INTO requests (book_id,title,author,cover_url,user_id,username,status,created_at)
-                        VALUES (?,?,?,?,?,?, 'pending', ?)""", (book_id, title, author, cover_url, user['id'], user['username'], now))
+        admin_key = secrets.token_urlsafe(24)
+        cur = db().execute("""INSERT INTO requests (book_id,title,author,cover_url,user_id,username,status,created_at,admin_hash)
+                              VALUES (?,?,?,?,?,?, 'pending', ?, ?)""",
+                           (book_id, title, author, cover_url, user['id'], user['username'], now, hash_token(admin_key)))
         db().commit()
-        notify(f'Book request from {user["username"]}', f'{title}' + (f' by {author}' if author else ''), 'books')
+        what = f'{title}' + (f' by {author}' if author else '')
+        notify(f'Book request from {user["username"]}', what, 'books')
+        push_admins(f'Book request from {user["username"]}', what,
+                    {'kind': 'request', 'id': cur.lastrowid, 'key': admin_key}, 'requests')
     return {'status': 'pending'}
 
 
@@ -548,10 +717,18 @@ def get_request_row(request_id):
     return row
 
 
+def admin_or_key(ctx, row):
+    """Name of who decides: an Audiobookshelf admin, or the one-off key from an admin's push notification."""
+    key = ctx.query.get('key', [''])[0]
+    if key and row['admin_hash'] and secrets.compare_digest(row['admin_hash'], hash_token(key)):
+        return 'notification'
+    return ctx.require_admin()['username']
+
+
 @route('POST', '/api/requests/{id}/approve')
 def approve_request(ctx, id):
-    admin = ctx.require_admin()
     row = get_request_row(id)
+    admin = {'username': admin_or_key(ctx, row)}
     if row['status'] != 'pending':
         raise ApiError(409, f"Request is already {row['status']}")
     ll_add_and_search(row['book_id'])
@@ -564,8 +741,8 @@ def approve_request(ctx, id):
 
 @route('POST', '/api/requests/{id}/deny')
 def deny_request(ctx, id):
-    admin = ctx.require_admin()
     row = get_request_row(id)
+    admin = {'username': admin_or_key(ctx, row)}
     if row['status'] != 'pending':
         raise ApiError(409, f"Request is already {row['status']}")
     db().execute("UPDATE requests SET status='denied', decided_at=?, decided_by=? WHERE id=?", (time.time(), admin['username'], row['id']))
@@ -640,10 +817,14 @@ def signup(ctx):
         raise ApiError(409, 'That username is already taken')
 
     token = secrets.token_urlsafe(24)
-    cur = db().execute("""INSERT INTO signups (username, display_name, note, token_hash, client_ip, status, created_at)
-                          VALUES (?,?,?,?,?, 'pending', ?)""", (username, display_name, note, hash_token(token), ctx.client_ip, time.time()))
+    admin_key = secrets.token_urlsafe(24)
+    cur = db().execute("""INSERT INTO signups (username, display_name, note, token_hash, admin_hash, client_ip, status, created_at)
+                          VALUES (?,?,?,?,?,?, 'pending', ?)""",
+                       (username, display_name, note, hash_token(token), hash_token(admin_key), ctx.client_ip, time.time()))
     db().commit()
-    notify(f'Account request: {username}', (display_name + (f' - {note}' if note else '')) or 'No note', 'bust_in_silhouette')
+    about = (display_name + (f' - {note}' if note else '')) or 'No note'
+    notify(f'Account request: {username}', about, 'bust_in_silhouette')
+    push_admins(f'Account request: {username}', about, {'kind': 'signup', 'id': cur.lastrowid, 'key': admin_key}, 'signups')
     return {'id': cur.lastrowid, 'token': token, 'status': 'pending'}
 
 
@@ -679,10 +860,10 @@ def signup_complete(ctx, id):
 
 
 def decide_signup(ctx, signup_id, status):
-    admin = ctx.require_admin()
     row = db().execute('SELECT * FROM signups WHERE id=?', (signup_id,)).fetchone()
     if not row:
         raise ApiError(404, 'Account request not found')
+    admin = {'username': admin_or_key(ctx, row)}
     if row['status'] != 'pending':
         raise ApiError(409, f"Account request is already {row['status']}")
     db().execute('UPDATE signups SET status=?, decided_at=?, decided_by=? WHERE id=?', (status, time.time(), admin['username'], row['id']))
@@ -698,6 +879,55 @@ def approve_signup(ctx, id):
 @route('POST', '/api/signups/{id}/deny')
 def deny_signup(ctx, id):
     return decide_signup(ctx, id, 'denied')
+
+
+PUSH_TOKEN_RE = re.compile(r'^[A-Za-z0-9_:.-]{20,4096}$')
+
+
+@route('POST', '/api/push/devices')
+def register_push_device(ctx):
+    """A signed-in device asks for pushes: "your book is ready", and for admins, account and book requests."""
+    user = ctx.require_user()
+    token = str(ctx.json().get('token') or '')
+    if not PUSH_TOKEN_RE.match(token):
+        raise ApiError(400, 'Invalid push token')
+    db().execute('INSERT OR REPLACE INTO push_devices (token, user_id, is_admin, updated_at) VALUES (?,?,?,?)',
+                 (token, user['id'], 1 if user['isAdmin'] else 0, time.time()))
+    db().commit()
+    return {'registered': True, 'push': bool(fcm_account())}
+
+
+@route('POST', '/api/push/devices/remove')
+def remove_push_device(ctx):
+    """No sign-in needed: a device that signs out forgets itself (knowing the token is enough)."""
+    token = str(ctx.json().get('token') or '')
+    db().execute('DELETE FROM push_devices WHERE token=?', (token,))
+    db().commit()
+    return {'registered': False}
+
+
+def check_ready_books():
+    """Requested books that reached the library: tell whoever asked for them, once."""
+    rows = db().execute("SELECT * FROM requests WHERE status='approved' AND ready_notified=0").fetchall()
+    if not rows:
+        return
+    statuses = ll_raw_statuses()
+    for row in rows:
+        if statuses.get(row['book_id']) != 'library':
+            continue
+        db().execute('UPDATE requests SET ready_notified=1 WHERE id=?', (row['id'],))
+        db().commit()
+        push_user(row['user_id'], 'Your book is ready', f"{row['title']}" + (f" by {row['author']}" if row['author'] else ''),
+                  {'kind': 'ready', 'id': row['id']}, 'books')
+
+
+def ready_watcher():
+    while True:
+        time.sleep(CONFIG['ready_check_seconds'])
+        try:
+            check_ready_books()
+        except Exception as e:
+            log.warning('Ready check failed: %s', e)
 
 
 COVER_PATH_RE = re.compile(r'^cache/[\w./-]+\.(jpg|jpeg|png|webp)$', re.I)
@@ -821,6 +1051,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     CONFIG.update(load_config())
     init_db()
+    threading.Thread(target=ready_watcher, daemon=True).start()
     server = ThreadingHTTPServer(('0.0.0.0', int(CONFIG['port'])), Handler)
     log.info('frogshelf-broker v%s listening on port %s', VERSION, CONFIG['port'])
     server.serve_forever()

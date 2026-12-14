@@ -142,8 +142,20 @@ dependencies {
   // OK HTTP
   implementation 'com.squareup.okhttp3:okhttp:4.9.2'
 
+  // Frogshelf push notifications
+  implementation platform('com.google.firebase:firebase-bom:33.7.0')
+  implementation 'com.google.firebase:firebase-messaging'
+
   // Jackson for JSON
   implementation 'com.fasterxml.jackson.module:jackson-module-kotlin:2.12.2'
 }
 
 apply from: 'capacitor.build.gradle'
+
+// Push notifications need google-services.json (Firebase project "frogfin", Android app com.froger.frogshelf).
+// Without it the app still builds; push just reports itself unavailable.
+if (file('google-services.json').exists()) {
+  apply plugin: 'com.google.gms.google-services'
+} else {
+  logger.warn('google-services.json not found, building without push notifications')
+}

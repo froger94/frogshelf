@@ -5,6 +5,7 @@ Run with: python3 -m unittest broker/test_broker.py
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,6 +34,7 @@ class Fakes:
         self.ll_books = {}            # book id -> AudioStatus
         self.ll_downloads = []
         self.ntfy = []
+        self.pushes = []
         self.markhistory = []
         self.deletehistory = []
         self.history = []             # LazyLibrarian history rows: (rowid, status, download id)
@@ -159,11 +161,26 @@ def make_ll(fakes):
 
 
 def make_ntfy(fakes):
+    """ntfy, plus Google's OAuth and FCM endpoints for push tests."""
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def do_POST(self):
+            if self.path == '/oauth/token':
+                self.rfile.read(int(self.headers['Content-Length']))
+                data = json.dumps({'access_token': 'google-access', 'expires_in': 3600}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                return self.wfile.write(data)
+            if self.path.startswith('/fcm/v1/projects/frogshelf-test/messages:send'):
+                msg = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['message']
+                fakes.pushes.append({'auth': self.headers.get('Authorization'), **msg})
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             fakes.ntfy.append((self.headers.get('Title'), self.rfile.read(int(self.headers['Content-Length'])).decode()))
             self.send_response(200)
             self.send_header('Content-Length', '0')
@@ -224,6 +241,95 @@ class BrokerTest(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(f'expected {count} ntfy messages, got {self.fakes.ntfy}')
+
+    # -- push notifications --
+    def enable_push(self):
+        key = os.path.join(self.tmp.name, 'key.pem')
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', key],
+                       check=True, capture_output=True)
+        account = os.path.join(self.tmp.name, 'account.json')
+        up = f'http://127.0.0.1:{self.ntfy.server_port}'
+        with open(account, 'w') as f:
+            json.dump({'project_id': 'frogshelf-test', 'client_email': 'push@frogshelf-test.iam',
+                       'private_key': open(key).read(), 'token_uri': up + '/oauth/token'}, f)
+        broker.CONFIG.update({'fcm_service_account': account, 'fcm_api_url': up + '/fcm'})
+        broker._fcm.update(token=None, expires=0, account=None)
+        return key
+
+    def test_signature_verifies_with_openssl(self):
+        key = self.enable_push()
+        n, d = broker.rsa_private_key(open(key).read())
+        msg, sig, pub = (os.path.join(self.tmp.name, x) for x in ('msg', 'sig', 'pub'))
+        open(msg, 'wb').write(b'hello frogs')
+        open(sig, 'wb').write(broker.rs256_sign(b'hello frogs', n, d))
+        subprocess.run(['openssl', 'pkey', '-in', key, '-pubout', '-out', pub], check=True, capture_output=True)
+        ok = subprocess.run(['openssl', 'dgst', '-sha256', '-verify', pub, '-signature', sig, msg], capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_push_device_registration(self):
+        self.assertEqual(self.call('POST', '/api/push/devices', {'token': 'x' * 40})[0], 401)
+        self.assertEqual(self.call('POST', '/api/push/devices', {'token': 'bad token'}, FRIEND_TOKEN)[0], 400)
+        self.assertEqual(self.call('POST', '/api/push/devices', {'token': 'f' * 40}, FRIEND_TOKEN)[0], 200)
+        self.assertEqual(self.call('POST', '/api/push/devices', {'token': 'a' * 40}, ADMIN_TOKEN)[0], 200)
+        rows = dict(broker.db().execute('SELECT token, is_admin FROM push_devices').fetchall())
+        self.assertEqual(rows, {'f' * 40: 0, 'a' * 40: 1})
+        self.call('POST', '/api/push/devices/remove', {'token': 'f' * 40})
+        self.assertEqual(broker.db().execute('SELECT COUNT(*) FROM push_devices').fetchone()[0], 1)
+
+    def test_signup_pushes_admins_and_key_approves(self):
+        self.enable_push()
+        self.call('POST', '/api/push/devices', {'token': 'admin-phone-token-0001'}, ADMIN_TOKEN)
+        self.call('POST', '/api/push/devices', {'token': 'friend-phone-token-001'}, FRIEND_TOKEN)
+        s = self.call('POST', '/api/signup', {'username': 'newfrog', 'displayName': 'New Frog'})[1]
+        self.wait_for(lambda: self.fakes.pushes)
+        time.sleep(0.2)
+        self.assertEqual(len(self.fakes.pushes), 1)  # admins only
+        push = self.fakes.pushes[0]
+        self.assertEqual((push['auth'], push['token']), ('Bearer google-access', 'admin-phone-token-0001'))
+        data = push['data']
+        self.assertEqual((data['kind'], data['id'], data['channel']), ('signup', str(s['id']), 'signups'))
+        # wrong key is not enough, the right one approves without signing in
+        self.assertEqual(self.call('POST', f"/api/signups/{s['id']}/approve?key=nope")[0], 401)
+        self.assertEqual(self.call('POST', f"/api/signups/{s['id']}/approve?key={data['key']}"), (200, {'status': 'approved'}))
+        self.assertEqual(self.call('POST', f"/api/signups/{s['id']}/deny?key={data['key']}")[0], 409)
+
+    def test_friend_book_request_pushes_admins_and_key_denies(self):
+        self.enable_push()
+        self.call('POST', '/api/push/devices', {'token': 'admin-phone-token-0001'}, ADMIN_TOKEN)
+        self.call('POST', '/api/requests', {'bookId': 'OL1W', 'title': 'Dune', 'author': 'Herbert'}, FRIEND_TOKEN)
+        self.wait_for(lambda: self.fakes.pushes)
+        data = self.fakes.pushes[0]['data']
+        self.assertEqual((data['kind'], data['title'], data['body']), ('request', 'Book request from dave', 'Dune by Herbert'))
+        self.assertEqual(self.call('POST', f"/api/requests/{data['id']}/deny?key={data['key']}"), (200, {'status': 'denied'}))
+
+    def test_ready_push_goes_to_requester_once(self):
+        self.enable_push()
+        self.call('POST', '/api/push/devices', {'token': 'friend-phone-token-001'}, FRIEND_TOKEN)
+        self.call('POST', '/api/push/devices', {'token': 'other-phone-token-0001'}, OTHER_TOKEN)
+        r = self.call('POST', '/api/requests', {'bookId': 'OL2W', 'title': 'Emma', 'author': 'Austen'}, FRIEND_TOKEN)
+        rid = broker.db().execute('SELECT id FROM requests').fetchone()[0]
+        self.call('POST', f'/api/requests/{rid}/approve', {}, ADMIN_TOKEN)
+        broker.check_ready_books()
+        time.sleep(0.2)
+        self.assertEqual(self.fakes.pushes, [])  # not in the library yet
+        self.fakes.ll_books['OL2W'] = 'Open'
+        broker.check_ready_books()
+        broker.check_ready_books()
+        self.wait_for(lambda: self.fakes.pushes)
+        time.sleep(0.2)
+        self.assertEqual(len(self.fakes.pushes), 1)
+        self.assertEqual(self.fakes.pushes[0]['token'], 'friend-phone-token-001')
+        self.assertEqual(self.fakes.pushes[0]['data']['body'], 'Emma by Austen')
+
+    def test_old_requests_are_not_announced_after_upgrade(self):
+        conn = broker.db()
+        conn.executescript('DROP TABLE requests; CREATE TABLE requests (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL, '
+                           "title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', cover_url TEXT, user_id TEXT NOT NULL, "
+                           'username TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, decided_at REAL, decided_by TEXT);')
+        conn.execute("INSERT INTO requests (book_id,title,user_id,username,status,created_at) VALUES ('OL3W','Old','u-friend','dave','approved',0)")
+        conn.commit()
+        broker.init_db()
+        self.assertEqual(conn.execute('SELECT ready_notified FROM requests').fetchone()[0], 1)
 
     # -- identity --
     def test_info_and_me(self):

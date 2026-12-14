@@ -1,4 +1,7 @@
-import { CapacitorHttp } from '@capacitor/core'
+import { CapacitorHttp, Capacitor, registerPlugin } from '@capacitor/core'
+
+// Native side: android/.../push/FrogshelfPush.kt (Firebase Cloud Messaging)
+const FrogshelfPush = registerPlugin('FrogshelfPush')
 
 // The Frogshelf broker runs next to Audiobookshelf, so its address follows from the server address: on this port for
 // LAN/Tailscale addresses, or under this path when Audiobookshelf is reached through a domain (Cloudflare Tunnel)
@@ -172,8 +175,41 @@ class Broker {
   completeAccountRequest(serverAddress, id, token, password) {
     return this.send('POST', this.urlFor(serverAddress), `/api/signup/${id}/complete`, { auth: false, body: { token, password } })
   }
+
+  // -- push notifications ("your book is ready", and account/book requests for admins) --
+
+  /** After signing in: ask for notification permission once, then tell the broker where to reach this phone */
+  async registerPush() {
+    if (Capacitor.getPlatform() !== 'android') return
+    try {
+      const baseUrl = this.baseUrl
+      if (!baseUrl || !(await this.getInfo(this.store.getters['user/getServerAddress']))) return
+      const { available, token } = await FrogshelfPush.getToken()
+      if (!available || !token) return
+      await FrogshelfPush.requestPermission()
+      await FrogshelfPush.setBroker({ url: baseUrl })
+      await this.call('POST', '/api/push/devices', { body: { token } })
+      this.pushRegistration = { baseUrl, token }
+    } catch (error) {
+      console.warn('[Broker] Push registration failed', error)
+    }
+  }
+
+  /** After signing out: this phone stops getting that account's notifications */
+  async unregisterPush() {
+    const registration = this.pushRegistration
+    this.pushRegistration = null
+    if (!registration) return
+    await this.send('POST', registration.baseUrl, '/api/push/devices/remove', { auth: false, body: { token: registration.token } }).catch(() => null)
+  }
 }
 
 export default (context, inject) => {
-  inject('broker', new Broker(context))
+  const broker = new Broker(context)
+  inject('broker', broker)
+  // Signing in (or the app reconnecting on start) registers for pushes; signing out unregisters
+  context.store.watch(
+    (state) => state.user.user?.id || null,
+    (userId) => (userId ? broker.registerPush() : broker.unregisterPush())
+  )
 }
