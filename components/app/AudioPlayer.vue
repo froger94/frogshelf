@@ -208,7 +208,7 @@ export default {
   },
   computed: {
     theme() {
-      return document.documentElement.dataset.theme || 'dark'
+      return document.documentElement.dataset.theme || 'komi'
     },
     menuItems() {
       const items = []

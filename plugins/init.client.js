@@ -275,10 +275,10 @@ export default ({ store, app }, inject) => {
   inject('isValidVersion', isValidVersion)
 
   // Set theme
+  // Frogshelf: Komi is the default until someone picks another theme
+  document.documentElement.dataset.theme = 'komi'
   app.$localStore?.getTheme()?.then((theme) => {
-    if (theme) {
-      document.documentElement.dataset.theme = theme
-    }
+    document.documentElement.dataset.theme = theme || 'komi'
   })
 
   // iOS Only

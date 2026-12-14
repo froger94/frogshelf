@@ -389,6 +389,10 @@ export default {
         {
           text: this.$strings.LabelThemeLight,
           value: 'light'
+        },
+        {
+          text: this.$strings.LabelThemeKomi,
+          value: 'komi'
         }
       ]
     },
@@ -686,7 +690,7 @@ export default {
     },
     async init() {
       this.loading = true
-      this.theme = (await this.$localStore.getTheme()) || 'dark'
+      this.theme = (await this.$localStore.getTheme()) || 'komi'
       this.deviceData = await this.$db.getDeviceData()
       this.$store.commit('setDeviceData', this.deviceData)
       this.setDeviceSettings()

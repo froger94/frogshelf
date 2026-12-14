@@ -17,6 +17,12 @@
     --color-track-cursor: 229 231 235;
     --color-track: 107 114 128;
     --color-track-buffered: 75 85 99;
+    --color-accent: 26 214 145;
+    --color-error: 255 82 82;
+    --color-info: 33 150 243;
+    --color-success: 76 175 80;
+    --color-success-dark: 59 138 62;
+    --color-warning: 251 140 0;
     --gradient-item-page: linear-gradient(169deg, rgba(0, 0, 0, 0.4) 0%, rgba(55, 56, 56, 1) 80%);
     --gradient-audio-player: linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, rgba(38, 38, 38, 1) 80%);
     --gradient-minimized-audio-player: linear-gradient(145deg, rgba(38, 38, 38, 0.5) 0%, rgba(38, 38, 38, 0.9) 20%, rgb(38, 38, 38) 60%);
@@ -41,6 +47,32 @@
       --gradient-minimized-audio-player: rgb(0, 0, 0);
     }
   
+  /* Frogshelf: matches the "komi" Omarchy theme (near-black, electric cyan) */
+  html[data-theme='komi'] {
+    color: #c8faff;
+    --color-bg: 8 12 18;
+    --color-bg-hover: 19 32 48;
+    --color-fg: 200 250 255;
+    --color-fg-muted: 143 196 212;
+    --color-primary: 2 3 6;
+    --color-secondary: 16 26 36;
+    --color-border: 44 65 80;
+    --color-bg-toggle: 8 12 18;
+    --color-bg-toggle-selected: 28 46 64;
+    --color-track-cursor: 0 229 255;
+    --color-track: 44 65 80;
+    --color-track-buffered: 31 90 110;
+    --color-accent: 0 229 255;
+    --color-error: 255 33 69;
+    --color-info: 47 111 255;
+    --color-success: 0 168 196;
+    --color-success-dark: 0 128 150;
+    --color-warning: 255 176 0;
+    --gradient-item-page: linear-gradient(169deg, rgba(0, 0, 0, 0.4) 0%, rgba(8, 12, 18, 1) 80%);
+    --gradient-audio-player: linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, rgba(2, 3, 6, 1) 80%);
+    --gradient-minimized-audio-player: linear-gradient(145deg, rgba(16, 26, 36, 0.5) 0%, rgba(16, 26, 36, 0.9) 20%, rgb(16, 26, 36) 60%);
+  }
+
   html[data-theme='light'] {
     color: black;
     --color-bg: 255 255 255;
@@ -64,3 +96,9 @@
     @apply bg-primary
   }
 }
+/* Frogshelf: Komi toasts */
+html[data-theme='komi'] .Toastify__toast--success { background-color: #0a3d4a; color: #c8faff; border: 1px solid #00e5ff; }
+html[data-theme='komi'] .Toastify__toast--error { background-color: #4a0a16; color: #ffd6dd; border: 1px solid #ff2145; }
+html[data-theme='komi'] .Toastify__toast--info { background-color: #101a24; color: #c8faff; border: 1px solid #2f6fff; }
+html[data-theme='komi'] .Toastify__toast--warning { background-color: #3d2a00; color: #ffe7a8; border: 1px solid #ffb000; }
+html[data-theme='komi'] .Toastify__progress-bar { background-color: #00e5ff; }
